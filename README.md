@@ -4,8 +4,6 @@ Detection rules that prove they actually fire. I wrote 24 Sigma rules, ran real 
 
 ![blacklight design notes — the hand-drawn plan for rule synthesis, the validation harness, and the scoring pipeline](docs/hero2.jpg)
 
-![blacklight results: 9 of 24 rules validated, the coverage matrix, and the worst offenders](docs/hero.svg)
-
 ## The problem
 
 You can write a detection rule that looks completely fine, commit it, and never find out it doesn't fire. Nothing errors. Nothing warns you. It just sits in the repo looking like coverage you don't actually have.
