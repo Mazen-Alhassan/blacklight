@@ -1,101 +1,68 @@
 # blacklight
 
-Detection rules that prove they actually fire. I wrote 24 Sigma rules, ran real attacks at them, and kept score. Nine of them work. The rest don't, and now I can tell you exactly why.
+Most detection rules never get tested. You write one, commit it, and assume it works. blacklight runs real attacks against every rule and checks whether it actually fires.
 
-![blacklight design notes — the hand-drawn plan for rule synthesis, the validation harness, and the scoring pipeline](docs/hero2.jpg)
+**Result: 9 out of 24 rules work.** The other 15 don't, and the report says why.
 
-## The problem
+![blacklight design notes: the hand-drawn plan for the validation harness and scoring](docs/hero2.jpg)
 
-You can write a detection rule that looks completely fine, commit it, and never find out it doesn't fire. Nothing errors. Nothing warns you. It just sits in the repo looking like coverage you don't actually have.
+## What it does
 
-So I built a lab that checks. Every rule runs against real kernel telemetry from attacks I actually executed in a throwaway Linux container, plus 150 windows of boring normal activity. Each rule comes out with a measured true positive count and a measured false positive rate instead of a guess.
+- Runs real attacks (Atomic Red Team) inside a throwaway Linux container
+- Records what the kernel sees with auditd
+- Runs 24 Sigma detection rules against those logs
+- Also runs them against 150 windows of normal activity to count false alarms
+- Gives every rule a grade
 
-Out of 24 rules: **9 are validated**, 6 fire but are way too noisy to ship, 1 only fires some of the time, and 4 are straight up broken because they need log fields this lab doesn't even have.
+## Results
 
-Fair warning on scope. The sensor is auditd on a single Linux box, so anything Windows specific isn't validated and I say so instead of pretending. The evasion testing is shallow too — just renamed binaries and simple encoding — and it already beat two of the rules that do fire.
+| Grade | Rules | What it means |
+|---|---|---|
+| validated | 9 | Fires on every attack, 1% false alarms or less |
+| noisy | 6 | Fires, but too many false alarms |
+| partial | 1 | Fires on some attacks, not all |
+| unfirable | 4 | Has all the data it needs, never fires |
+| broken | 4 | Needs log fields this lab doesn't have (Windows fields) |
 
-Everything above comes from one run, saved as `data/results.json`. The kernel didn't drop a single event on it.
+- Median detection time: about 1 ms
+- Events dropped by the kernel during the run: 0
 
-## Quick start
+Full breakdown in [FINDINGS.md](FINDINGS.md).
 
-The report and the hero images regenerate from the saved results, and you don't need Docker for that part:
+## How it works
+
+1. Docker starts two containers: a **target** that runs the attacks and a **sensor** running auditd.
+2. Before and after each attack, the target runs a unique marker command. That tells me exactly which logs belong to which attack, without trusting clocks.
+3. The logs get cleaned up and loaded into SQLite.
+4. pySigma turns each rule into a SQL query, and it runs against the logs.
+5. Each rule gets graded and everything goes into an HTML report.
+
+I locked the grading rules in [docs/SPEC.md](docs/SPEC.md) before I saw any results, so I couldn't move the goalposts.
+
+## Run it
+
+Tests and the report work without Docker:
 
 ```
 python3 -m venv .venv && . .venv/bin/activate
 pip install pysigma pysigma-backend-sqlite pyyaml jinja2 pytest
-make test                      # unit tests, no Docker
-python -m scoring.rescore      # re-score the committed telemetry.db
-make report                    # rebuild docs/report.html from results.json
+make test
+make report
 ```
 
-A full run does need Docker, since it stands up a privileged auditd sensor container and a target:
+A full run needs Docker:
 
 ```
-make run BENIGN=150 REPS=2     # lab up, run atomics + benign, score, tear down
-make report                    # coverage matrix and worst offenders
+make run BENIGN=150 REPS=2
+make report
 ```
 
-`make run` brings the lab up, runs every atomic and benign profile as a timed window, grabs the audit log, normalizes it into SQLite, scores every rule, then tears it all down. It also checks that the kernel didn't lose any events, and fails the run if it did.
+## Limitations
 
-## How it works
+- One Linux machine only. No Windows logs and no network traffic between machines.
+- I wrote the "normal activity" myself, so it's cleaner than real-world noise.
+- Evasion testing is basic (renamed binaries, simple encoding), and it still got past 2 rules.
 
-**The lab**
-- Docker Compose runs two containers against one kernel.
-- A privileged sensor container runs auditd with `pid=host`.
-- A normal looking target container runs the attacks and the benign work.
-- auditd is the only sensor. One vocabulary covers process execution, outbound connections, ptrace, kernel module loads, and file watches.
-- Sticking to one sensor keeps the field-availability analysis honest. If I'd split it across two agents I couldn't tell you which one was missing what.
+## Built with
 
-**Timing the windows without a clock**
-- The executor never reads a clock to time a window.
-- Instead it runs a uniquely named sentinel before and after each activity (`/bin/true __LWSTART_<uuid>__`).
-- The sensor logs those sentinels like any other exec.
-- The normalizer uses the sentinel timestamps to work out where each window starts and ends.
-- Then it figures out which events belong to that window by walking the process tree from the shell the executor spawned.
-- This gets rid of clock skew between the orchestrator, the target, and the sensor.
-- It also keeps lab activity separate from all the Docker noise the sensor picks up anyway.
-
-**The engine**
-- `engine/pipeline.py` maps Sigma field names onto the real telemetry columns.
-- That map is the one place describing what the lab actually carries.
-- If a rule names a field that isn't in the map, it's marked `broken` before any query runs, and the report tells you which field is missing.
-- Everything else gets compiled to SQL by pySigma and run against the events table.
-
-**The score** — every rule lands in exactly one bucket:
-- `validated` — fires on every attack window for its technique, and false positives stay at or under 1%
-- `noisy` — fires on the attack, but throws way too many false positives
-- `partial` — fires on some attack windows but not all of them
-- `unfirable` — every field it needs is there, it just never fired
-- `broken` — needs a field the lab doesn't have
-- `untested` — no atomic test exercises it
-
-I locked this taxonomy into `docs/SPEC.md` before I'd seen a single number, so I couldn't move the goalposts once results started coming in.
-
-**Where to read more**
-- `docs/SPEC.md` — the spec and the locked data schema
-- `docs/ARCHITECTURE.md` — module boundaries and why things are split the way they are
-- `FINDINGS.md` — what this run actually found, in full
-
-## Known limitations
-
-Putting these up front because they're the first thing anyone asks about.
-
-- **Single host.** No lateral movement, no network sensor, no east-west traffic. If it needs two machines, it's out of scope here.
-- **No Windows telemetry.** Those 4 broken rules are Sigma rules written against Sysmon and Windows Event Log fields (`GrantedAccess`, `Hashes`, `IntegrityLevel`, `EventID`, `TargetObject`). I left them in on purpose, because catching them is the whole point.
-- **File-open telemetry is namespace-bound.** auditd `-w` path watches are tied to inodes and namespaces, so the sensor in its own container can't see file opens inside the target. That's why `shadow_file_read` comes back `unfirable`. It's a real gap, not a bug.
-- **The benign corpus is synthetic.** I wrote it, and I wrote the rules too, so it's biased toward the noise I thought to create. The 0% median false positive rate on the clean rules points the right way, but it isn't what you'd get against the millions of events a real SIEM sees.
-- **Evasion testing is shallow.** Renamed binaries and simple encoding, that's it. It still beat two of the firing rules (see `FINDINGS.md`), which says more about how much room is left than about how good the rules are.
-- **Atomic Red Team tests are known-signature attacks.** Real attackers don't work off the same script.
-
-## Layout
-
-```
-lab/        docker compose, sensor + target images, audit.rules
-harness/    executor, sensor lifecycle, auditd parser, normalizer, noise
-engine/     Sigma field mapping and SQL compilation
-scoring/    windows + matches -> results.json, plus a Docker-free rescore
-rules/      candidate Sigma, and the synthesizer that writes them from intel
-report/     results.json -> report.html and the hero images
-data/       results.json and the telemetry it came from
-docs/       SPEC, ARCHITECTURE, report.html, hero images
-```
+Python, Sigma / pySigma, auditd, Docker, SQLite
